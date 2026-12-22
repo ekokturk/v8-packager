@@ -1,0 +1,15 @@
+diff --git a/BUILD.gn b/BUILD.gn
+--- a/BUILD.gn
++++ b/BUILD.gn
+@@ -6418,6 +6418,11 @@
+ }
+ 
+ v8_cluster_source_set("v8_base_without_compiler") {
++  if (is_win && is_debug && is_clang) {
++    # MSVC checked iterators require extra constexpr steps to sort the flags.
++    cflags_cc = [ "/clang:-fconstexpr-steps=4000000" ]
++  }
++
+   # Only targets in this file and gcmole can depend on this.
+   visibility = [
+     ":*",

@@ -1,0 +1,18 @@
+diff --git a/config/compiler/BUILD.gn b/config/compiler/BUILD.gn
+--- a/config/compiler/BUILD.gn
++++ b/config/compiler/BUILD.gn
+@@ -342,6 +342,14 @@
+   ldflags = []
+   defines = []
+   configs = []
++
++  if (is_clang) {
++    if (is_win) {
++      cflags += [ "/clang:-w" ]
++    } else {
++      cflags += [ "-w" ]
++    }
++  }
+ 
+   # System-specific flags. If your compiler flags apply to one of the
+   # categories here, add it to the associated file to keep this shared config

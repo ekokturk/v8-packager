@@ -1,0 +1,22 @@
+diff --git a/config/BUILDCONFIG.gn b/config/BUILDCONFIG.gn
+--- a/config/BUILDCONFIG.gn
++++ b/config/BUILDCONFIG.gn
+@@ -170,6 +170,8 @@
+   # https://chromium.googlesource.com/chromium/src/+/main/docs/component_build.md
+   is_component_build = is_debug && current_os != "android" &&
+                        current_os != "ios" && current_os != "watchos"
++
++  allow_android_component_build = false
+ }
+ 
+ assert(!(is_debug && is_official_build), "Can't do official debug builds")
+@@ -177,7 +179,8 @@
+        "Can't use component build on iOS")
+ assert(!(current_os == "watchos" && is_component_build),
+        "Can't use component build on watchOS")
+-assert(!(current_os == "android" && is_component_build),
++assert(!(current_os == "android" && is_component_build) ||
++           allow_android_component_build,
+        "Can't use component build on Android")
+ 
+ declare_args() {

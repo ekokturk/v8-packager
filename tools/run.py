@@ -29,8 +29,8 @@ def parseArgs():
     # Fetch Args
     argParser.add_argument('--version',
         type=str,
-        default="13.7",
-        help='Target platforms')
+        default="15.9",
+        help='V8 release selector. Uses a pinned revision when available.')
 
     # Build Args
     argParser.add_argument('--platform',
@@ -93,6 +93,7 @@ def main():
         v8.resetRepository()
         requestedPlatforms = [PlatformType[platform] for platform in args.PLATFORMS]
         v8.fetchBinaryDependencies(requestedPlatforms)
+        v8.fetchProjectDependencies(requestedPlatforms)
         v8.applyPatches()
     if args.build:
         buildSettingsList = getBuildSettingsFromArgs(args)

@@ -1,0 +1,13 @@
+diff --git a/src/partition_alloc/partition_tls.h b/src/partition_alloc/partition_tls.h
+--- a/src/partition_alloc/partition_tls.h
++++ b/src/partition_alloc/partition_tls.h
+@@ -102,6 +102,9 @@
+ // `sizeof(ThreadCache)` triggers a compile-time failure pointing here.
+ #if PA_BUILDFLAG(HAS_64_BIT_POINTERS)
+ constexpr inline size_t kThreadCacheStorageSize =
++#if PA_BUILDFLAG(IS_WIN) && defined(_ITERATOR_DEBUG_LEVEL) && _ITERATOR_DEBUG_LEVEL > 0
++    8 +  // MSVC checked iterators add a proxy pointer to the quarantine vector.
++#endif
+     1392 + (PA_BUILDFLAG(ENABLE_PARTITION_LOCK_PRIORITY_INHERITANCE) ? 8 : 0) +
+     ((PA_BUILDFLAG(EXPENSIVE_DCHECKS_ARE_ON) ||
+       PA_BUILDFLAG(ENABLE_PARTITION_LOCK_REENTRANCY_CHECK))

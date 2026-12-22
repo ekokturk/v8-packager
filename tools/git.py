@@ -4,6 +4,13 @@ import shutil
 import subprocess
 
 
+def getHead(target):
+	return subprocess.check_output(
+		['git', '--git-dir', os.path.join(target, '.git'), 'rev-parse', '--verify', 'HEAD'],
+		stderr=subprocess.PIPE, text=True,
+	).strip()
+
+
 def _fetch(args, cwd):
 	env = os.environ.copy()
 	env['GIT_TERMINAL_PROMPT'] = '0'
@@ -83,6 +90,15 @@ def fetch(url, target):
 		], cwd=target)
 		_fetch(fetch_args, target)
 	subprocess.check_call(['git', 'checkout', '-f', '-B', 'Branch_'+ref, 'FETCH_HEAD'], cwd=target)
+
+def fetchPinned(url, target):
+	ref = url.rsplit('@', 1)[-1]
+	if len(ref) == 40 and os.path.isdir(os.path.join(target, '.git')):
+		result = subprocess.run(['git', 'rev-parse', 'HEAD'], cwd=target, capture_output=True, text=True)
+		if result.returncode == 0 and result.stdout.strip() == ref:
+			return
+	fetch(url, target)
+
 
 def applyPatch(patchFile, target):
 	check = subprocess.run(

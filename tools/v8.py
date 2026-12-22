@@ -1,11 +1,14 @@
 
+import hashlib
 import io
+import json
 import os
 import re
 import shutil
 import stat
 import subprocess
 import sys
+import tarfile
 import zipfile
 import requests
 import platform as sysPlatform
@@ -13,6 +16,7 @@ from enum import Enum
 from typing import List
 
 import tools.git as git
+from tools.revisions import PINNED_RELEASES, getPinnedRelease
 from tools.types import ArchType, EnvVars, PlatformType, BuildConfig
 
 class V8:
@@ -55,7 +59,6 @@ class V8:
 		def __init__(self, libraryType: 'V8.LibraryType' = None):
 			self.libraryType: 'V8.LibraryType' = libraryType if libraryType is not None else V8.LibraryType.Static
 			self.defaultArgs = self._getDefaultArgs()
-			pass
 
 		def _getDefaultArgs(self):
 			args = dict()
@@ -74,7 +77,6 @@ class V8:
 			args['v8_optimized_debug'] = True
 
 			# Extensions
-			args['v8_use_snapshot'] = True
 			args['v8_use_external_startup_data'] = False
 			args['v8_enable_verify_heap'] = False
 			args['v8_enable_fast_mksnapshot'] = False
@@ -87,19 +89,32 @@ class V8:
 
 			return args
 
-		def getBuildArgs(self, buildSettings: 'V8.BuildSettings'):
+		def getBuildArgs(self, buildSettings: 'V8.BuildSettings', version: 'V8.Version' = None):
 			args = self.defaultArgs.copy()
+			if version is not None and version.major >= 15:
+				# The sandbox requires hardened bundled libc++, which is incompatible
+				# with the platform C++ runtime used by embedders of these packages.
+				args['v8_enable_sandbox'] = False
+				args['v8_enable_temporal_support'] = False
+				args['use_siso'] = False
 
 			# Platform
-			args['is_clang'] = True  # V8 13.x requires Clang on all platforms (clang-cl on Windows)
+			args['is_clang'] = True
 
 			if PlatformType.Windows == buildSettings.platform:
 				args['target_os'] = "win"
+				if version is not None and version.major >= 15:
+					args['use_allocator_shim'] = False
 			elif PlatformType.Linux == buildSettings.platform:
 				args['target_os'] = "linux"
 				args['use_sysroot'] = False
+				if version is not None and version.major >= 15:
+					args['use_allocator_shim'] = False
 			elif PlatformType.Android == buildSettings.platform:
 				args['target_os'] = "android"
+				if (version is not None and (version.major, version.minor) == (15, 9) and
+					self.libraryType == V8.LibraryType.Shared):
+					args['allow_android_component_build'] = True
 			else:
 				raise RuntimeError("Error: Unsupported Platform")
 
@@ -126,7 +141,9 @@ class V8:
 		
 	@staticmethod
 	def initializeRepository(version: 'V8.Version'):
-		git.fetch('https://chromium.googlesource.com/v8/v8.git@' + f'{version.major}.{version.minor}-lkgr' , 'v8')
+		pin = getPinnedRelease(version.toString())
+		ref = pin[1] if pin else f'{version.major}.{version.minor}-lkgr'
+		git.fetch(f'https://chromium.googlesource.com/v8/v8.git@{ref}', 'v8')
 		return V8(os.getcwd())
 
 	def __init__(self, root):
@@ -144,6 +161,14 @@ class V8:
 			int(re.search(r'V8_BUILD_NUMBER (\d+)', versionContent).group(1)),
 			int(re.search(r'V8_PATCH_LEVEL (\d+)', versionContent).group(1))
 		)
+		self.sourceRevision = git.getHead(self._v8Dir)
+		branch = f'{self.version.major}.{self.version.minor}'
+		pin = PINNED_RELEASES.get(branch)
+		if pin is not None and (self.version.toString(), self.sourceRevision) != pin:
+			raise RuntimeError(
+				f'Expected V8 {pin[0]} at {pin[1]}, found {self.version.toString()} at '
+				f'{self.sourceRevision}. Fetch the pinned checkout with --fetch --version {branch}.'
+			)
 	
 	def fetchBinaryDependencies(self, platforms: List[PlatformType] = None):
 		platforms = set(platforms or list(PlatformType))
@@ -208,6 +233,8 @@ class V8:
 			'v8/buildtools',
 			'v8/base/trace_event/common',
 			'v8/third_party/abseil-cpp',
+			'v8/third_party/boringssl/src',
+			'v8/third_party/dragonbox/src',
 			'v8/third_party/fast_float/src',
 			'v8/third_party/fp16/src',
 			'v8/third_party/highway/src',
@@ -218,6 +245,7 @@ class V8:
 			'v8/third_party/libunwind/src',
 			'v8/third_party/llvm-libc/src',
 			'v8/third_party/markupsafe',
+			'v8/third_party/nasm',
 			'v8/third_party/googletest/src',
 			'v8/third_party/partition_alloc',
 			'v8/third_party/perfetto',
@@ -226,11 +254,14 @@ class V8:
 			'v8/tools/clang',
 			'v8/third_party/depot_tools',
 		]
+		if PlatformType.Windows in platforms:
+			requiredDeps.append('v8/tools/win')
 		if PlatformType.Android in platforms:
 			requiredDeps.extend([
 				'v8/third_party/android_platform',
 				'v8/third_party/catapult',
 				'v8/third_party/colorama/src',
+				'v8/third_party/cpu_features',
 				'v8/third_party/cpu_features/src',
 			])
 		namespace = {}
@@ -242,26 +273,47 @@ class V8:
 			if not name.startswith('v8'):
 				name = 'v8/' + name
 			if name in requiredDeps:
-				if(isinstance(url, dict)):
-					git.fetch(url["url"], name)
-				else:
-					git.fetch(url, name)
+				git.fetchPinned(url['url'] if isinstance(url, dict) else url, name)
+
+		libclangDependency = deps.get('third_party/llvm-libclang')
+		if libclangDependency:
+			self._fetchLibclang(libclangDependency)
 
 		if PlatformType.Android in platforms:
 			self.fetchAndroidToolchain()
 
 		gclientArgsFile = os.path.join(self._v8Dir, 'build/config/gclient_args.gni')
-		if not os.path.isfile(gclientArgsFile) and os.path.exists(os.path.dirname(gclientArgsFile)):
-			with open(gclientArgsFile, 'a') as f:
-				f.write('declare_args() { checkout_google_benchmark = false }\n')
+		if os.path.exists(os.path.dirname(gclientArgsFile)):
+			with open(gclientArgsFile, 'w') as f:
+				f.write('declare_args() {\n  checkout_google_benchmark = false\n')
+				for name in namespace.get('gclient_gn_args', []):
+					f.write(f'  {name} = {json.dumps(namespace["vars"][name])}\n')
+				f.write('}\n')
 
-		# Download prebuilt clang toolchain (normally done by gclient sync hook)
-		# Required for is_clang=true; update.py is self-contained and uses its own stamp file.
 		clangUpdateScript = os.path.join(self._v8Dir, 'tools', 'clang', 'scripts', 'update.py')
-		clangStampFile = os.path.join(self._v8Dir, 'third_party', 'llvm-build', 'Release+Asserts', 'cr_build_revision')
-		if os.path.exists(clangUpdateScript) and not os.path.exists(clangStampFile):
-			print("Downloading prebuilt clang toolchain (this may take a while)...")
+		if os.path.isfile(clangUpdateScript):
 			subprocess.check_call([sys.executable, clangUpdateScript])
+
+	def _fetchLibclang(self, dependency):
+		prefix = 'Win/' if sysPlatform.system() == 'Windows' else 'Linux_x64/'
+		package = next(obj for obj in dependency['objects'] if obj['object_name'].startswith(prefix))
+		outputDir = os.path.join(self._v8Dir, 'third_party', 'llvm-libclang')
+		stampFile = os.path.join(outputDir, '.package-version')
+		if os.path.isfile(stampFile):
+			with open(stampFile) as file:
+				if file.read().strip() == package['sha256sum']:
+					return
+
+		url = f'https://storage.googleapis.com/{dependency["bucket"]}/{package["object_name"]}'
+		response = requests.get(url)
+		response.raise_for_status()
+		if hashlib.sha256(response.content).hexdigest() != package['sha256sum']:
+			raise RuntimeError('Downloaded libclang package does not match V8 DEPS checksum.')
+		os.makedirs(outputDir, exist_ok=True)
+		with tarfile.open(fileobj=io.BytesIO(response.content), mode='r:xz') as archive:
+			archive.extractall(outputDir)
+		with open(stampFile, 'w') as file:
+			file.write(package['sha256sum'])
 
 	def fetchAndroidToolchain(self):
 		namespace = {}
@@ -280,7 +332,7 @@ class V8:
 
 		url = (
 			'https://chrome-infra-packages.appspot.com/dl/'
-			f"{package['package']}/+/{version}"
+			f"{package['package'].replace('${{platform}}', 'linux-amd64')}/+/{version}"
 		)
 		archiveFile = os.path.join(self._v8Dir, 'third_party', 'android_toolchain.zip')
 		print('Downloading Android NDK toolchain (this may take a while)...')
@@ -418,6 +470,12 @@ class V8:
 		if not os.path.isfile(licenseFile):
 			raise RuntimeError(f"Error: Expected V8 license file at {licenseFile}")
 		shutil.copy(licenseFile, os.path.join(outDir, 'LICENSE'))
+		for dependency in ('boringssl', 'dragonbox'):
+			dependencyDir = os.path.join(self._v8Dir, 'third_party', dependency, 'src')
+			if self.version.major >= 15 and os.path.isdir(dependencyDir):
+				for filename in os.listdir(dependencyDir):
+					if filename.startswith('LICENSE'):
+						shutil.copy(os.path.join(dependencyDir, filename), os.path.join(outDir, f'{filename}.{dependency}'))
 
 	def exportBuildInfo(
 		self,
@@ -518,14 +576,19 @@ class V8:
 			'source.properties',
 		))
 		androidNdkRevision = androidNdkProperties.get('Pkg.Revision')
+		if not androidNdkRevision:
+			androidNdkRevision = _readText(os.path.join(
+				self._v8Dir, 'third_party', 'android_toolchain', 'ndk', '.cipd-version',
+			))
 		clangVersion = _getClangVersion(platform)
-		releaseArgs = projectSettings.getBuildArgs(V8.BuildSettings(platform, arch, BuildConfig.Release))
-		debugArgs = projectSettings.getBuildArgs(V8.BuildSettings(platform, arch, BuildConfig.Debug))
+		releaseArgs = projectSettings.getBuildArgs(V8.BuildSettings(platform, arch, BuildConfig.Release), self.version)
+		debugArgs = projectSettings.getBuildArgs(V8.BuildSettings(platform, arch, BuildConfig.Debug), self.version)
 
 		lines = [
 			'V8 Package Information',
 			'======================',
 			f'V8 version: {self.version.toString()}',
+			f'V8 source revision: {self.sourceRevision}',
 			f'Platform: {platform.value}',
 			f'Architecture: {arch.value}',
 			f'Library type: {projectSettings.libraryType.value}',
@@ -534,9 +597,11 @@ class V8:
 			'Build settings',
 			'--------------',
 			f'JIT: {_enabled(not releaseArgs.get("v8_jitless", False))}',
-			f'Snapshots: {_enabled(releaseArgs.get("v8_use_snapshot", False))}',
+			'Snapshots: enabled',
 			f'External startup data: {_enabled(releaseArgs.get("v8_use_external_startup_data", False))}',
 			f'Pointer compression: {_enabled(releaseArgs.get("v8_enable_pointer_compression", False))}',
+			f'V8 sandbox: {_enabled(releaseArgs["v8_enable_sandbox"]) if "v8_enable_sandbox" in releaseArgs else "upstream default"}',
+			f'Allocator shim: {_enabled(releaseArgs["use_allocator_shim"]) if "use_allocator_shim" in releaseArgs else "upstream default"}',
 			f'Internationalization/i18n: {_enabled(releaseArgs.get("v8_enable_i18n_support", False))}',
 			f'WebAssembly: {_enabled(releaseArgs.get("v8_enable_webassembly", False))}',
 			f'Component/shared build: {_yesNo(releaseArgs.get("is_component_build", False))}',
@@ -563,6 +628,8 @@ class V8:
 				'C++ standard library: system libstdc++',
 				'Linux sysroot: disabled; uses container system libraries',
 			])
+			if self.version.major >= 15 and projectSettings.libraryType == V8.LibraryType.Static:
+				lines.append('Link libraries: pthread, dl, atomic')
 		elif platform == PlatformType.Android:
 			lines.extend([
 				'C++ standard library: Android NDK libc++',
@@ -630,10 +697,10 @@ class V8:
 
 	def _compileAndExport(self, outLibDir: str, projectSettings: ProjectSettings, buildSettings: BuildSettings, env):
 		projectPath = os.path.join(self._v8Dir,'out.gn', buildSettings.platform.value.lower(), buildSettings.arch.value.lower(), buildSettings.config.value.lower())
-		self._generateProject(projectPath, projectSettings.getBuildArgs(buildSettings), env)
+		self._generateProject(projectPath, projectSettings.getBuildArgs(buildSettings, self.version), env)
 		target = 'v8_monolith' if projectSettings.libraryType == V8.LibraryType.Static else 'v8'
 		self._compileProject(projectPath, target, env)
-		self._exportLibs(projectPath, outLibDir, buildSettings.platform, buildSettings.config, projectSettings.libraryType)
+		self._exportLibs(projectPath, outLibDir, buildSettings.platform, projectSettings.libraryType, env)
 		self.exportCompileDefinitions(projectPath, outLibDir)
 		# Remove symbol exports left by older builds. Debug information remains
 		# in static archives for the final application or DLL link.
@@ -642,71 +709,43 @@ class V8:
 		if os.path.isdir(symbolsDir):
 			shutil.rmtree(symbolsDir)
 
-	def _exportLibs(self, projectLibDir: str, outLibDir: str, platform: PlatformType, buildConfig: BuildConfig, libraryType: 'V8.LibraryType' = None):
-		# Generate pattern to search library
-		def _getExpectedOutputFilePatterns(platform: PlatformType, buildConfig: BuildConfig):
-			def _generateLibPatterns(libNames: List[str], extensions: List[str]):
-				patterns = []
-				for libName in libNames:
-					escapedBaseName = re.escape(libName)
-					escapedExtensions = "|".join(map(re.escape, extensions))
-					pattern = rf'^{escapedBaseName}(?:\.(?:{escapedExtensions}))+(\.(?:{escapedExtensions}))?$'
-					patterns.append(pattern)
-				return patterns
+	def _exportLibs(self, projectLibDir: str, outLibDir: str, platform: PlatformType, libraryType: 'V8.LibraryType', env: EnvVars):
+		print(f'Packaging v8 in {outLibDir}')
+		isWindows = platform == PlatformType.Windows
+		if libraryType == V8.LibraryType.Static:
+			filename = 'v8_monolith.lib' if isWindows else 'libv8_monolith.a'
+			outFilename = 'v8.lib' if isWindows else 'libv8.a'
+			libraries = [
+				(os.path.join(root, filename), outFilename)
+				for root, _, files in os.walk(projectLibDir) if filename in files
+			]
+		else:
+			# GN lists the transitive component libraries from this checkout.
+			runtimeDeps = subprocess.check_output(
+				[self._getBinExecutable('gn'), 'desc', '-q', '--script-executable=' + sys.executable,
+				 projectLibDir, '//:v8', 'runtime_deps'],
+				cwd=self._v8Dir, env=env, text=True,
+			)
+			extension = '.dll' if isWindows else '.so'
+			libraries = []
+			for path in runtimeDeps.splitlines():
+				if path.endswith(extension):
+					library = os.path.join(projectLibDir, path)
+					libraries.append((library, os.path.basename(path)))
+					if isWindows and os.path.isfile(library + '.lib'):
+						libraries.append((library + '.lib', os.path.basename(path) + '.lib'))
 
-			if libraryType == V8.LibraryType.Static:
-				if PlatformType.Windows == platform:
-					return [r'^v8_monolith\.lib$']
-				else:
-					return [r'^libv8_monolith\.a$']
-
-			# Shared library build
-			libNames = []
-			extensions = []
-			if PlatformType.Windows == platform:
-				libNames = ["v8", "v8_libbase", "v8_libplatform", "zlib"]
-				extensions = ['dll', 'dll.lib']
-			else:
-				libNames = ["libv8", "libv8_libbase", "libv8_libplatform", "libchrome_zlib"]
-				if PlatformType.Linux == platform:
-					extensions = ['so']
-				elif PlatformType.Android == platform:
-					extensions = ['cr.so']
-			return _generateLibPatterns(libNames, extensions)
-
-
+		if not libraries:
+			raise RuntimeError(f'No V8 libraries found in {projectLibDir}')
+		for library, _ in libraries:
+			if not os.path.isfile(library):
+				raise RuntimeError(f'Expected V8 library was not built: {library}')
 		if os.path.isdir(outLibDir):
 			shutil.rmtree(outLibDir)
 		os.makedirs(outLibDir, exist_ok=True)
-
-		if(not os.path.isdir(projectLibDir)):
-			print(f"Error: Directory {projectLibDir} does not exist!")
-		
-		print(f'Packaging v8 in {outLibDir}')
-
-		filePatterns = _getExpectedOutputFilePatterns(platform, buildConfig)
-
-		if libraryType == V8.LibraryType.Static:
-			# V8 emits the monolithic static library under obj/; package it with
-			# the generic library name embedders consume.
-			for root, dirs, files in os.walk(projectLibDir):
-				for filename in files:
-					libPath = os.path.join(root, filename)
-					for pattern in filePatterns:
-						if re.match(pattern, filename):
-							outFilename = 'v8.lib' if platform == PlatformType.Windows else 'libv8.a'
-							outPath = os.path.join(outLibDir, outFilename)
-							print(f'\t{filename} -> {outFilename}')
-							shutil.copy(libPath, outPath)
-		else:
-			for filename in os.listdir(projectLibDir):
-				libPath = os.path.join(projectLibDir, filename)
-				outPath = os.path.join(outLibDir, filename)
-				if os.path.isfile(libPath):
-					for pattern in filePatterns:
-						if re.match(pattern, filename):
-							print(f'\t{filename}')
-							shutil.copy(libPath, outPath)
+		for library, filename in libraries:
+			print(f'\t{filename}')
+			shutil.copy(library, os.path.join(outLibDir, filename))
 
 	def _setupWindowsEnv(self) -> EnvVars:
 		env = os.environ.copy()
@@ -752,6 +791,7 @@ class V8:
 				key, value = line.split('=', 1)
 				env[key] = value
 		env[f'vs{vsVersion}_install'] = os.path.dirname(msvcPath)
+		env['vs2026_install'] = os.path.dirname(msvcPath)
 		print(f'\t- Visual Studio {vsVersion} in {msvcPath}')
 		toolset = env.get('VCToolsVersion')
 		if toolset is None:
@@ -774,6 +814,12 @@ class V8:
 
 	def _setupAndroidEnv(self) -> EnvVars:
 		env = os.environ.copy()
+		if self.version.major >= 15:
+			# The Clang updater uses target_os to fetch Android compiler runtimes.
+			gclientFile = os.path.join(self._v8Dir, '.gclient')
+			if not os.path.isfile(gclientFile):
+				with open(gclientFile, 'w') as file:
+					file.write('target_os = ["android"]\n')
 		self._ensureClangToolchain('clang', env)
 		self._call(
 			[sys.executable, 'install-sysroot.py', '--arch=amd64'],
@@ -807,11 +853,16 @@ class V8:
 		gnArgs = list()
 		for k, v in genArgs.items():
 			gnArgs.append(k + '=' + _formatGnValue(v))
-		self._call([self._getBinExecutable('gn'), 'gen', projectPath, '--args=' + ' '.join(gnArgs)], '', env)
+		self._call([
+			self._getBinExecutable('gn'), 'gen', projectPath,
+			'--script-executable=' + sys.executable, '--args=' + ' '.join(gnArgs),
+		], '', env)
 		if not os.path.isdir(projectPath):
 			raise RuntimeError(f"\nExpected generated project directory to exist {projectPath}")
 
 	def _compileProject(self, projectPath: str, target: str, env: EnvVars):
+		env = env.copy()
+		env['PATH'] = self._binDir + os.pathsep + env.get('PATH', os.defpath)
 		args = [self._getBinExecutable('ninja'), '-C', projectPath]
 		jobs = env.get('V8_PACKAGER_JOBS')
 		if jobs:

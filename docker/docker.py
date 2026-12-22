@@ -2,12 +2,18 @@ import argparse
 import os
 import shutil
 import subprocess
+import sys
 import time
 from enum import Enum
 
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 PROJECT_DIR = os.path.dirname(SCRIPT_DIR)
+sys.path.insert(0, PROJECT_DIR)
+
+from tools.git import getHead
+from tools.revisions import getPinnedRelease
+
 IMAGE_PREFIX = "v8-packager"
 
 
@@ -96,7 +102,7 @@ def build_image(platform):
 def build_v8(
     platform, source, workspace, architectures, configurations, library_type,
     memory, jobs, prepare, git_cache,
-    archive_dir=None, version="13.7"
+    archive_dir=None, version="15.9"
 ):
     required_os = docker_platform(platform)
     active_os = docker_os()
@@ -176,6 +182,13 @@ def prepare_workspace(source, platform):
 
 
 def has_valid_checkout(workspace, version=None):
+    pin = getPinnedRelease(version) if version else None
+    if pin is not None:
+        try:
+            return getHead(os.path.join(workspace, "v8")) == pin[1]
+        except (OSError, subprocess.CalledProcessError):
+            return False
+
     git_dir = os.path.join(workspace, "v8", ".git")
     head_file = os.path.join(git_dir, "HEAD")
     if not os.path.isfile(head_file):
@@ -271,7 +284,7 @@ def main():
         default=16,
         help="Maximum parallel Ninja jobs",
     )
-    parser.add_argument("--version", default="13.7")
+    parser.add_argument("--version", default="15.9")
     parser.add_argument(
         "--archive",
         action="store_true",

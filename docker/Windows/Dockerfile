@@ -45,10 +45,10 @@ RUN powershell -Command \
 RUN powershell -Command \
     $ProgressPreference = 'SilentlyContinue'; \
     Invoke-WebRequest \
-      -Uri https://go.microsoft.com/fwlink/?linkid=2317808 \
+      -Uri https://go.microsoft.com/fwlink/?linkid=2370315 \
       -OutFile C:\winsdksetup.exe; \
     Start-Process -Wait C:\winsdksetup.exe -ArgumentList \
-      '/features OptionId.WindowsDesktopDebuggers /quiet /norestart'; \
+      '/features OptionId.DesktopCPPx86 OptionId.DesktopCPPx64 OptionId.WindowsDesktopDebuggers /quiet /norestart'; \
     Remove-Item C:\winsdksetup.exe
 
 WORKDIR C:/workspace
